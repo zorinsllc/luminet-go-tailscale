@@ -93,6 +93,8 @@ type endpoint struct {
 	bestAddrAt         mono.Time   // time best address re-confirmed
 	trustBestAddrUntil mono.Time   // time when bestAddr expires
 	sentPing           map[stun.TxID]sentPing
+	pendingDiscoSends  map[discoSendKey]struct{}
+	isCallMeMaybe      bool
 	endpointState      map[netip.AddrPort]*endpointState // netip.AddrPort type for key (instead of [epAddr]) as [endpointState] is irrelevant for Geneve-encapsulated paths
 	isCallMeMaybeEP    map[netip.AddrPort]bool
 
@@ -438,10 +440,17 @@ func (e *endpointDisco) shortString() string {
 	return e.controlShort
 }
 
+type discoSendKey struct {
+	to      epAddr
+	size    int
+	purpose discoPingPurpose
+}
+
 type sentPing struct {
 	to      epAddr
 	at      mono.Time
-	timer   *time.Timer // timeout timer
+	timer   *time.Timer  // timeout timer
+	cancel  *atomic.Bool // set when timeout wins before send acquires Conn.mu
 	purpose discoPingPurpose
 	size    int                    // size of the disco message
 	resCB   *pingResultAndCallback // or nil for internal use
@@ -1253,6 +1262,9 @@ func (de *endpoint) discoPingTimeout(txid stun.TxID) {
 	if !ok {
 		return
 	}
+	if sp.cancel != nil {
+		sp.cancel.Store(true)
+	}
 	bestUntrusted := mono.Now().After(de.trustBestAddrUntil)
 	if sp.to == de.bestAddr.epAddr && bestUntrusted {
 		de.clearBestAddrLocked()
@@ -1284,6 +1296,10 @@ const (
 )
 
 func (de *endpoint) removeSentDiscoPingLocked(txid stun.TxID, sp sentPing, result discoPingResult) {
+	// Cancel before stopping timer so an in-flight sender cannot start after removal.
+	if sp.cancel != nil {
+		sp.cancel.Store(true)
+	}
 	// Stop the timer for the case where sendPing failed to write to UDP.
 	// In the case of a timer already having fired, this is a no-op:
 	sp.timer.Stop()
@@ -1311,20 +1327,31 @@ const discoPingSize = len(disco.Magic) + key.DiscoPublicRawLen + disco.NonceLen 
 //
 // The caller should use de.discoKey as the discoKey argument.
 // It is passed in so that sendDiscoPing doesn't need to lock de.mu.
-func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun.TxID, size int, logLevel discoLogLevel) {
+func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun.TxID, size int, purpose discoPingPurpose, logLevel discoLogLevel, canceled *atomic.Bool) {
 	size = min(size, MaxDiscoPingSize)
 	padding := max(size-discoPingSize, 0)
+	pkey := discoSendKey{to: ep, size: size, purpose: purpose}
 
-	sent, _ := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
+	sent, _ := de.c.sendDiscoMessageCancelable(ep, de.publicKey, discoKey, &disco.Ping{
 		TxID:    [12]byte(txid),
 		NodeKey: de.c.publicKeyAtomic.Load(),
 		Padding: padding,
-	}, logLevel)
+	}, logLevel, canceled)
 	if !sent {
+		if purpose != pingCLI {
+			de.mu.Lock()
+			delete(de.pendingDiscoSends, pkey)
+			de.mu.Unlock()
+		}
 		de.forgetDiscoPing(txid)
 		return
 	}
 
+	if purpose != pingCLI {
+		de.mu.Lock()
+		delete(de.pendingDiscoSends, pkey)
+		de.mu.Unlock()
+	}
 	if size != 0 {
 		metricSentDiscoPeerMTUProbes.Add(1)
 		metricSentDiscoPeerMTUProbeBytes.Add(int64(pingSizeToPktLen(size, ep)))
@@ -1407,9 +1434,18 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	}
 	de.lastSendAny = now
 	for _, s := range sizes {
+		pkey := discoSendKey{to: ep, size: min(s, MaxDiscoPingSize), purpose: purpose}
+		if purpose != pingCLI {
+			if _, ok := de.pendingDiscoSends[pkey]; ok {
+				continue
+			}
+			de.pendingDiscoSends[pkey] = struct{}{}
+		}
 		txid := stun.NewTxID()
+		cancel := new(atomic.Bool)
 		de.sentPing[txid] = sentPing{
 			to:      ep,
+			cancel:  cancel,
 			at:      now,
 			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
 			purpose: purpose,
@@ -1419,7 +1455,7 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
-		go de.sendDiscoPing(ep, epDisco.key(), txid, s, logLevel)
+		go de.sendDiscoPing(ep, epDisco.key(), txid, s, purpose, logLevel, cancel)
 	}
 }
 
@@ -1459,7 +1495,15 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
-		go de.c.enqueueCallMeMaybe(derpAddr, de)
+		if !de.isCallMeMaybe {
+			de.isCallMeMaybe = true
+			go func() {
+				de.c.enqueueCallMeMaybe(derpAddr, de)
+				de.mu.Lock()
+				de.isCallMeMaybe = false
+				de.mu.Unlock()
+			}()
+		}
 	}
 }
 

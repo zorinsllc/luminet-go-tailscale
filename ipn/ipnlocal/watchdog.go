@@ -6,6 +6,7 @@ package ipnlocal
 import (
 	"log"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/tstime"
@@ -87,14 +88,17 @@ func (b *LocalBackend) runDeadlockProbe() {
 		return
 	}
 
-	t := b.deadlockTimer
-	if t == nil {
-		t = time.AfterFunc(deadlockTimeout, b.reportDeadlock)
-		b.deadlockTimer = t
-	} else {
-		t.Reset(deadlockTimeout)
-	}
-	defer t.Stop()
+	// AfterFunc.Stop does not wait for an already queued callback. Give every
+	// probe its own completion flag rather than resetting a shared timer: a
+	// callback delayed by a process/host stall must not kill a recovered backend
+	// or mistake a subsequent probe for the one whose deadline expired.
+	finished := new(atomic.Bool)
+	t := time.AfterFunc(deadlockTimeout, func() { b.reportDeadlockUnlessFinished(finished) })
+	b.deadlockTimer = t
+	defer func() {
+		finished.Store(true)
+		t.Stop()
+	}()
 
 	b.probeLocks()
 }
@@ -134,12 +138,24 @@ func (b *LocalBackend) probeLocalBackendLock() {
 	defer b.mu.Unlock()
 }
 
-func (b *LocalBackend) reportDeadlock() {
+func (b *LocalBackend) reportDeadlockUnlessFinished(finished *atomic.Bool) {
+	if finished.Load() {
+		return
+	}
+	stacks := goroutineStacks()
+	// Stack collection itself can be delayed while a process resumes. A lock
+	// probe that has since completed is no longer evidence of a deadlock.
+	if finished.Load() {
+		return
+	}
 	logf := b.logf
 	if logf == nil {
 		logf = log.Printf
 	}
-	logf("ipnlocal watchdog goroutine stacks:\n%s", goroutineStacks())
+	logf("ipnlocal watchdog goroutine stacks:\n%s", stacks)
+	if finished.Load() {
+		return
+	}
 	panic("ipnlocal: watchdog timeout")
 }
 

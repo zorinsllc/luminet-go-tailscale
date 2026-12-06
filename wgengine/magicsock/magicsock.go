@@ -181,6 +181,7 @@ type Conn struct {
 	connCtx       context.Context // closed on Conn.Close
 	connCtxCancel func()          // closes connCtx
 	donec         <-chan struct{} // connCtx.Done()'s to avoid context.cancelCtx.Done()'s mutex per call
+	pongQueue     chan discoPongReply
 
 	allocRelayEndpointPub *eventbus.Publisher[UDPRelayAllocReq]
 	portUpdatePub         *eventbus.Publisher[router.PortUpdate]
@@ -605,6 +606,7 @@ func newConn(logf logger.Logf) *Conn {
 		cloudInfo:     cloudinfo.New(logf),
 		initializedAt: mono.Now(),
 		udpSockets:    1,
+		pongQueue:     make(chan discoPongReply, 1024),
 	}
 	c.discoAtomic.Set(discoPrivate)
 	c.bind = &connBind{Conn: c, closed: true}
@@ -758,6 +760,9 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 
 	c.logf("magicsock: disco key = %v", c.discoAtomic.Short())
+	for range 8 {
+		go c.sendDiscoPongs()
+	}
 	return c, nil
 }
 
@@ -2075,6 +2080,10 @@ func (c *Conn) sendDiscoAllocateUDPRelayEndpointRequest(dst epAddr, dstKey key.N
 // The dstKey should only be non-zero if the dstDisco key
 // unambiguously maps to exactly one peer.
 func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel) (sent bool, err error) {
+	return c.sendDiscoMessageCancelable(dst, dstKey, dstDisco, m, logLevel, nil)
+}
+
+func (c *Conn) sendDiscoMessageCancelable(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel, canceled *atomic.Bool) (sent bool, err error) {
 	isDERP := dst.ap.Addr() == tailcfg.DerpMagicIPAddr
 	if _, isPong := m.(*disco.Pong); isPong && !isDERP && dst.ap.Addr().Is4() {
 		time.Sleep(debugIPv4DiscoPingPenalty())
@@ -2087,6 +2096,10 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 	}
 
 	c.mu.Lock()
+	if canceled != nil && canceled.Load() {
+		c.mu.Unlock()
+		return false, nil
+	}
 	if c.closed {
 		c.mu.Unlock()
 		return false, errConnClosed
@@ -2763,10 +2776,34 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 
 	ipDst := src
 	discoDest := di.discoKey
-	go c.sendDiscoMessage(ipDst, dstKey, discoDest, &disco.Pong{
-		TxID: dm.TxID,
-		Src:  src.ap,
-	}, discoVerboseLog)
+	c.enqueueDiscoPong(discoPongReply{dst: ipDst, dstKey: dstKey, dstDisco: discoDest, pong: disco.Pong{TxID: dm.TxID, Src: src.ap}})
+}
+
+type discoPongReply struct {
+	dst      epAddr
+	dstKey   key.NodePublic
+	dstDisco key.DiscoPublic
+	pong     disco.Pong
+}
+
+func (c *Conn) enqueueDiscoPong(reply discoPongReply) {
+	select {
+	case c.pongQueue <- reply:
+	default:
+		// A peer can send pings faster than replies can leave the socket.
+		// Never let that traffic create unbounded blocked goroutines.
+	}
+}
+
+func (c *Conn) sendDiscoPongs() {
+	for {
+		select {
+		case <-c.donec:
+			return
+		case reply := <-c.pongQueue:
+			c.sendDiscoMessage(reply.dst, reply.dstKey, reply.dstDisco, &reply.pong, discoVerboseLog)
+		}
+	}
 }
 
 // enqueueCallMeMaybe schedules a send of disco.CallMeMaybe to de via derpAddr
@@ -2778,10 +2815,10 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 // discovery round.
 func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	epDisco := de.disco.Load()
 	if epDisco == nil {
+		c.mu.Unlock()
 		return
 	}
 
@@ -2800,6 +2837,7 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 		// "full" ReSTUN which may or may not be a full one
 		// (depending on age) and may do HTTPS timing queries
 		// (if UDP is blocked). Good enough for now.
+		c.mu.Unlock()
 		go c.ReSTUN("refresh-for-peering")
 		return
 	}
@@ -2808,7 +2846,8 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 	for _, ep := range c.lastEndpoints {
 		eps = append(eps, ep.Addr)
 	}
-	go de.c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
+	c.mu.Unlock()
+	de.c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
 	if debugSendCallMeUnknownPeer() {
 		// Send a callMeMaybe packet to a non-existent peer
 		unknownKey := key.NewNode().Public()
@@ -3400,6 +3439,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		publicKey:         n.Key(),
 		publicKeyHex:      n.Key().UntypedHexString(),
 		sentPing:          map[stun.TxID]sentPing{},
+		pendingDiscoSends: map[discoSendKey]struct{}{},
 		endpointState:     map[netip.AddrPort]*endpointState{},
 		heartbeatDisabled: flags.heartbeatDisabled,
 		isWireguardOnly:   n.IsWireGuardOnly(),

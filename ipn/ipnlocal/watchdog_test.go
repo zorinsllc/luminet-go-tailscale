@@ -4,6 +4,7 @@
 package ipnlocal
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,4 +62,38 @@ func TestCheckDeadlocksRateLimitAndTimerReuse(t *testing.T) {
 		t.Fatal("runDeadlockProbe did not allocate the deadlock timer")
 	}
 	done()
+}
+
+func TestCompletedProbeDoesNotPanic(t *testing.T) {
+	finished := new(atomic.Bool)
+	finished.Store(true)
+	b := new(LocalBackend)
+	b.reportDeadlockUnlessFinished(finished)
+}
+
+func TestProbeCompletingDuringReportDoesNotPanic(t *testing.T) {
+	finished := new(atomic.Bool)
+	b := &LocalBackend{logf: func(string, ...any) { finished.Store(true) }}
+	b.reportDeadlockUnlessFinished(finished)
+}
+
+func TestStuckProbeStillPanics(t *testing.T) {
+	defer func() {
+		if got := recover(); got != "ipnlocal: watchdog timeout" {
+			t.Fatalf("panic = %v, want watchdog timeout", got)
+		}
+	}()
+	b := &LocalBackend{logf: func(string, ...any) {}}
+	b.reportDeadlockUnlessFinished(new(atomic.Bool))
+}
+
+func TestStaleProbeCannotReportNewProbe(t *testing.T) {
+	old := new(atomic.Bool)
+	old.Store(true)
+	current := new(atomic.Bool)
+	b := &LocalBackend{logf: func(string, ...any) { t.Fatal("stale probe logged") }}
+	b.reportDeadlockUnlessFinished(old)
+	if current.Load() {
+		t.Fatal("stale probe changed current probe")
+	}
 }
