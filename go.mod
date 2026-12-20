@@ -558,3 +558,5 @@ tool (
 	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 	github.com/stacklok/frizbee
 )
+
+replace gvisor.dev/gvisor => github.com/zorinsllc/luminet-go-netstack v0.0.0-20261220035717-c7c738fe2f96
