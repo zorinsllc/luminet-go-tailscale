@@ -5,13 +5,11 @@
 package version
 
 import (
-	"fmt"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 
-	tailscaleroot "tailscale.com"
 	"tailscale.com/types/lazy"
 )
 
@@ -59,59 +57,69 @@ var (
 
 var long lazy.SyncValue[string]
 
-// Long returns a full version number for this build, of one of the forms:
-//
-//   - "x.y.z-commithash-otherhash" for release builds distributed by Tailscale
-//   - "x.y.z-commithash" for release builds built with build_dist.sh
-//   - "x.y.z-changecount-commithash-otherhash" for untagged release branch
-//     builds by Tailscale (these are not distributed).
-//   - "x.y.z-changecount-commithash" for untagged release branch builds
-//     built with build_dist.sh
-//   - "x.y.z-devYYYYMMDD-tcommithash{,-dirty}" for builds of tailscale.com
-//     made with plain "go build" or "go install", or
-//     "x.y.z-devYYYYMMDD-gcommithash{,-dirty}" for such builds of a repo
-//     that imports tailscale.com
-//   - "x.y.z-ERR-BuildInfo" for builds made by plain "go run"
+// Long returns the Go module version for this build, without a leading v.
+// Standalone builds use the main module version; consumer builds use the
+// version of the tailscale.com dependency or replacement. Go-reported dirty
+// standalone builds include +dirty. Linker-stamped versions take precedence.
 func Long() string {
 	return long.Get(func() string {
 		if longStamp != "" {
 			return longStamp
 		}
-		bi := getEmbeddedInfo()
-		if !bi.valid {
-			return strings.TrimSpace(tailscaleroot.VersionDotTxt) + "-ERR-BuildInfo"
-		}
-		// The Go tool's embedded VCS info describes the main module's
-		// repo. By convention (matching mkversion's stamped versions),
-		// "t" always prefixes a tailscale.com commit and "g" a commit of
-		// some other repo that imports tailscale.com, such as Tailscale's
-		// proprietary repo.
-		hashPrefix := "t"
-		if bi.mainModule != "tailscale.com" {
-			hashPrefix = "g"
-		}
-		return fmt.Sprintf("%s-dev%s-%s%s%s", strings.TrimSpace(tailscaleroot.VersionDotTxt), bi.commitDate, hashPrefix, bi.commitAbbrev(), dirtyString())
+		return strings.TrimPrefix(goModuleVersion(), "v")
 	})
 }
 
 var short lazy.SyncValue[string]
 
-// Short returns a short version number for this build, of the forms:
-//
-//   - "x.y.z" for builds distributed by Tailscale or built with build_dist.sh
-//   - "x.y.z-devYYYYMMDD" for builds made with plain "go build" or "go install"
-//   - "x.y.z-ERR-BuildInfo" for builds made by plain "go run"
+// Short returns the Go module version for this build, without a leading v.
+// It retains the no-leading-v form used by Tailscale's version protocol.
+// Linker-stamped versions take precedence for official builds.
 func Short() string {
 	return short.Get(func() string {
 		if shortStamp != "" {
 			return shortStamp
 		}
-		bi := getEmbeddedInfo()
-		if !bi.valid {
-			return strings.TrimSpace(tailscaleroot.VersionDotTxt) + "-ERR-BuildInfo"
-		}
-		return strings.TrimSpace(tailscaleroot.VersionDotTxt) + "-dev" + bi.commitDate
+		return strings.TrimPrefix(goModuleVersion(), "v")
 	})
+}
+
+// goModuleVersion returns the version Go recorded for tailscale.com. In a
+// standalone build this is the main module version; in a consumer build it is
+// the replacement version when one is present, otherwise the selected module
+// version. Missing and devel versions are not useful in diagnostics, so they
+// are reported as unknown.
+func goModuleVersion() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	version := ""
+	if bi.Main.Path == "tailscale.com" {
+		version = bi.Main.Version
+	} else {
+		for _, dep := range bi.Deps {
+			if dep.Path != "tailscale.com" {
+				continue
+			}
+			if dep.Replace != nil {
+				version = dep.Replace.Version
+			} else {
+				version = dep.Version
+			}
+			break
+		}
+	}
+	if version == "" || version == "(devel)" {
+		return "unknown"
+	}
+	for _, setting := range bi.Settings {
+		if bi.Main.Path == "tailscale.com" && setting.Key == "vcs.modified" && setting.Value == "true" && !strings.HasSuffix(version, "+dirty") {
+			version += "+dirty"
+			break
+		}
+	}
+	return version
 }
 
 type embeddedInfo struct {
@@ -197,7 +205,9 @@ func dirtyString() string {
 }
 
 func majorMinorPatch() string {
-	ret, _, _ := strings.Cut(Short(), "-")
+	ret := strings.TrimPrefix(Short(), "v")
+	ret, _, _ = strings.Cut(ret, "-")
+	ret, _, _ = strings.Cut(ret, "+")
 	return ret
 }
 

@@ -249,7 +249,11 @@ func osVariant() string {
 }
 
 var isDev = sync.OnceValue(func() bool {
-	return strings.Contains(Short(), "-dev")
+	short := Short()
+	if shortStamp != "" {
+		return strings.Contains(short, "-dev")
+	}
+	return strings.Contains(short, "-") || strings.HasSuffix(short, "+dirty")
 })
 
 // Meta is a JSON-serializable type that contains all the version
@@ -259,13 +263,12 @@ type Meta struct {
 	// any hyphenated suffix.
 	MajorMinorPatch string `json:"majorMinorPatch"`
 
-	// IsDev is whether Short contains a -dev suffix. This is whether the build
-	// is a development build (as opposed to an official stable or unstable
-	// build stamped in the usual ways). If you just run "go install" or "go
-	// build" on a dev branch, this will be true.
+	// IsDev is whether this is an unstamped prerelease or dirty development
+	// build. If you just run "go install" or "go build" on a dev branch, this
+	// will be true.
 	IsDev bool `json:"isDev,omitempty"`
 
-	// Short is MajorMinorPatch but optionally adding "-dev" or "-devYYYYMMDD"
+	// Short includes the module prerelease and build metadata, when present.
 	// for dev builds, depending on how it was build.
 	Short string `json:"short"`
 

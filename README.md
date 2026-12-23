@@ -45,6 +45,13 @@ required.)
 go install tailscale.com/cmd/tailscale{,d}
 ```
 
+`version.Short()` and `version.Long()` report the Go module version recorded
+for `tailscale.com`, including `+dirty` for modified standalone source
+checkouts. When Tailscale is embedded by another Go module, they report the
+selected dependency or replacement version. These values omit Go's leading
+`v` to retain Tailscale's existing version protocol format. A build without
+usable module version metadata reports `unknown`.
+
 If you're packaging Tailscale for distribution, use `build_dist.sh`
 instead, to burn commit IDs and version info into the binaries:
 
