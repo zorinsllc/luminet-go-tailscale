@@ -260,7 +260,7 @@ var isDev = sync.OnceValue(func() bool {
 // information.
 type Meta struct {
 	// MajorMinorPatch is the "major.minor.patch" version string, without
-	// any hyphenated suffix.
+	// prerelease or build metadata.
 	MajorMinorPatch string `json:"majorMinorPatch"`
 
 	// IsDev is whether this is an unstamped prerelease or dirty development
@@ -269,11 +269,9 @@ type Meta struct {
 	IsDev bool `json:"isDev,omitempty"`
 
 	// Short includes the module prerelease and build metadata, when present.
-	// for dev builds, depending on how it was build.
 	Short string `json:"short"`
 
-	// Long is the full version string, including git commit hash(es) as the
-	// suffix.
+	// Long is the full module version or an explicit linker-stamped version.
 	Long string `json:"long"`
 
 	// UnstableBranch is whether the build is from an unstable (development)
